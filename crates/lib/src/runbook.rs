@@ -3,13 +3,13 @@
 //! operation aimed at a DN the configured search bases do not own.
 
 use crate::config::ResolvedLdapConfig;
-use crate::dn::{dn_depth, rdn_of, split_rdn_parent};
+use crate::dn::{dn_depth, normalise_dn, parent_of, rdn_of, split_rdn_parent};
 use crate::search_base::SearchBase;
 use nix_hapi_lib::plan::{
   DiffNode, FieldDiff, FieldTarget, RunbookStep, Status,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -118,7 +118,7 @@ pub fn to_runbook_steps(
       .collect(),
     bases,
   )?;
-  // Adds (parents before children), then renames + modifies (each
+  // Adds in the order `ordered_adds` gives, then renames + modifies (each
   // rename includes its own follow-up modify, so the two interleave
   // safely), then deletes (children before parents so the server
   // doesn't see orphans).  Renames sit before modifies because a
@@ -135,10 +135,7 @@ pub fn to_runbook_steps(
   let (renames, modifies): (Vec<_>, Vec<_>) = rest
     .into_iter()
     .partition(|op| matches!(op, LdapOperation::Rename { .. }));
-  let adds = sorted_by_key(adds, |op| match op {
-    LdapOperation::Add { dn, .. } => dn_depth(dn),
-    _ => 0,
-  });
+  let adds = ordered_adds(adds);
   let deletes = sorted_by_key(deletes, |op| match op {
     LdapOperation::Delete { dn } => std::cmp::Reverse(dn_depth(dn)),
     _ => std::cmp::Reverse(0),
@@ -160,6 +157,66 @@ pub fn to_runbook_steps(
 fn sorted_by_key<T, K: Ord>(mut v: Vec<T>, key: impl FnMut(&T) -> K) -> Vec<T> {
   v.sort_by_key(key);
   v
+}
+
+/// Adds in an order the server accepts.  A parent precedes its children, and
+/// an entry precedes every entry whose attribute values name its DN, so a
+/// group lands after its members.  A server that enforces referential
+/// integrity, as OpenLDAP's memberof overlay does with
+/// `olcMemberOfDangling: error`, refuses a group whose member does not exist
+/// yet.  Ties keep the depth order, and a cycle of references falls back to
+/// it, since no order satisfies the server there.
+fn ordered_adds(adds: Vec<LdapOperation>) -> Vec<LdapOperation> {
+  let adds = sorted_by_key(adds, |op| match op {
+    LdapOperation::Add { dn, .. } => dn_depth(dn),
+    _ => 0,
+  });
+  let index_by_dn: HashMap<String, usize> = adds
+    .iter()
+    .enumerate()
+    .filter_map(|(index, op)| match op {
+      LdapOperation::Add { dn, .. } => Some((normalise_dn(dn), index)),
+      _ => None,
+    })
+    .collect();
+  let predecessors: Vec<BTreeSet<usize>> = adds
+    .iter()
+    .enumerate()
+    .map(|(index, op)| {
+      let LdapOperation::Add { dn, attrs } = op else {
+        return BTreeSet::new();
+      };
+      attrs
+        .values()
+        .flatten()
+        .map(String::as_str)
+        .chain(parent_of(dn))
+        .filter_map(|named| index_by_dn.get(normalise_dn(named).as_str()))
+        .copied()
+        .filter(|&other| other != index)
+        .collect()
+    })
+    .collect();
+  let mut placed = vec![false; adds.len()];
+  let mut order = Vec::with_capacity(adds.len());
+  while order.len() < adds.len() {
+    let ready = (0..adds.len()).find(|&index| {
+      !placed[index] && predecessors[index].iter().all(|&other| placed[other])
+    });
+    let next = ready.unwrap_or_else(|| {
+      (0..adds.len())
+        .find(|&index| !placed[index])
+        .expect("an add is unplaced while the order is short")
+    });
+    placed[next] = true;
+    order.push(next);
+  }
+  let mut slots: Vec<Option<LdapOperation>> =
+    adds.into_iter().map(Some).collect();
+  order
+    .into_iter()
+    .map(|index| slots[index].take().expect("each add is placed once"))
+    .collect()
 }
 
 /// Rejects any operation aimed at a DN outside the configured search bases.
@@ -515,4 +572,109 @@ fn format_derived_display(inputs: &BTreeMap<String, String>) -> String {
     .map(|(alias, path)| format!("{}={}", alias, path))
     .collect();
   format!("<derived from {}>", parts.join(", "))
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  const BASE: &str = "dc=example,dc=org";
+
+  fn add(dn: &str, attrs: Vec<(&str, Vec<&str>)>) -> LdapOperation {
+    LdapOperation::Add {
+      dn: dn.to_string(),
+      attrs: attrs
+        .into_iter()
+        .map(|(attr, values)| {
+          (attr.to_string(), values.into_iter().map(str::to_string).collect())
+        })
+        .collect(),
+    }
+  }
+
+  fn dns(ops: &[LdapOperation]) -> Vec<&str> {
+    ops
+      .iter()
+      .map(|op| match op {
+        LdapOperation::Add { dn, .. } => dn.as_str(),
+        _ => unreachable!("only adds are ordered"),
+      })
+      .collect()
+  }
+
+  #[test]
+  fn a_group_follows_the_members_it_names() {
+    let ada = format!("uid=ada,ou=users,{BASE}");
+    let family = format!("cn=family,ou=groups,{BASE}");
+    let ordered = ordered_adds(vec![
+      add(&family, vec![("member", vec![ada.as_str()])]),
+      add(&ada, vec![("objectClass", vec!["inetOrgPerson"])]),
+    ]);
+    assert_eq!(dns(&ordered), vec![ada.as_str(), family.as_str()]);
+  }
+
+  #[test]
+  fn a_reference_matches_a_dn_spelled_differently() {
+    let ada = format!("uid=ada,ou=users,{BASE}");
+    let family = format!("cn=family,ou=groups,{BASE}");
+    let spelled = "UID=Ada, ou=Users, dc=example, dc=org";
+    let ordered = ordered_adds(vec![
+      add(&family, vec![("member", vec![spelled])]),
+      add(&ada, vec![("objectClass", vec!["inetOrgPerson"])]),
+    ]);
+    assert_eq!(dns(&ordered), vec![ada.as_str(), family.as_str()]);
+  }
+
+  #[test]
+  fn a_child_follows_its_parent_whatever_the_input_order() {
+    let users = format!("ou=users,{BASE}");
+    let ada = format!("uid=ada,{users}");
+    let ordered = ordered_adds(vec![
+      add(&ada, vec![("objectClass", vec!["inetOrgPerson"])]),
+      add(&users, vec![("objectClass", vec!["organizationalUnit"])]),
+    ]);
+    assert_eq!(dns(&ordered), vec![users.as_str(), ada.as_str()]);
+  }
+
+  #[test]
+  fn unrelated_adds_keep_their_order() {
+    let family = format!("cn=family,ou=groups,{BASE}");
+    let ada = format!("uid=ada,ou=users,{BASE}");
+    let ordered = ordered_adds(vec![
+      add(&family, vec![("objectClass", vec!["groupOfNames"])]),
+      add(&ada, vec![("objectClass", vec!["inetOrgPerson"])]),
+    ]);
+    assert_eq!(dns(&ordered), vec![family.as_str(), ada.as_str()]);
+  }
+
+  #[test]
+  fn a_reference_cycle_keeps_the_order() {
+    let admins = format!("cn=admins,ou=groups,{BASE}");
+    let users = format!("cn=users,ou=groups,{BASE}");
+    let ordered = ordered_adds(vec![
+      add(&admins, vec![("member", vec![users.as_str()])]),
+      add(&users, vec![("member", vec![admins.as_str()])]),
+    ]);
+    assert_eq!(dns(&ordered), vec![admins.as_str(), users.as_str()]);
+  }
+
+  #[test]
+  fn an_entry_naming_itself_is_not_held_back() {
+    let family = format!("cn=family,ou=groups,{BASE}");
+    let ordered =
+      ordered_adds(vec![add(&family, vec![("member", vec![family.as_str()])])]);
+    assert_eq!(dns(&ordered), vec![family.as_str()]);
+  }
+
+  #[test]
+  fn a_reference_outside_the_wave_changes_nothing() {
+    let family = format!("cn=family,ou=groups,{BASE}");
+    let ada = format!("uid=ada,ou=users,{BASE}");
+    let elsewhere = format!("uid=barbara,ou=users,{BASE}");
+    let ordered = ordered_adds(vec![
+      add(&family, vec![("member", vec![elsewhere.as_str()])]),
+      add(&ada, vec![("objectClass", vec!["inetOrgPerson"])]),
+    ]);
+    assert_eq!(dns(&ordered), vec![family.as_str(), ada.as_str()]);
+  }
 }
