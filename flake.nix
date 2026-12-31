@@ -2,12 +2,10 @@
   description = "LDAP provider for nix-hapi";
   inputs = {
     # LLM: Do NOT change this URL unless explicitly directed.  The bare
-    # `26.05` ref is a frozen release tag that never receives backports;
-    # `nixos-26.05` is the maintained release branch.  The branch is required
-    # here because `importCargoLock`'s fix to fetch crates from
-    # static.crates.io (crates.io now 403s generic curl User-Agents) exists
-    # only as a backport.
-    nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
+    # `26.11` ref is a frozen release tag that never receives backports;
+    # `nixpkgs-26.11` is the maintained release branch, so it is the one that
+    # follows security patches.
+    nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-26.11";
     rust-overlay.url = "github:oxalica/rust-overlay";
     crane.url = "github:ipetkov/crane";
     nix-hapi = {
@@ -149,9 +147,11 @@
           [
             openssl
           ]
-          ++ pkgs.lib.optionals pkgs.stdenv.isDarwin (with pkgs.darwin; [
-            libiconv
-          ]);
+          ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isDarwin (
+            with pkgs.darwin; [
+              libiconv
+            ]
+          );
         nativeBuildInputs = with pkgs; [
           pkg-config
         ];
