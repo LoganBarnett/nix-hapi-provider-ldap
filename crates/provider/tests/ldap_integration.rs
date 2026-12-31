@@ -1319,6 +1319,42 @@ async fn unmanaged_naming_contexts_are_neither_read_nor_written() {
 /// Removing a node from the declaration removes everything beneath it, with
 /// the runbook deleting deepest-first so the server never sees a non-leaf
 /// delete.
+/// A server that enforces referential integrity refuses a group whose member
+/// does not exist yet, so the members' adds come first however the desired
+/// state is keyed.
+#[tokio::test]
+async fn a_group_is_added_after_the_members_it_names() {
+  let server = TestLdapServer::start().await.expect("start slapd");
+  server
+    .initialize()
+    .await
+    .expect("initialize base structure");
+
+  let provider = make_provider();
+  let config = make_config(&server);
+
+  let desired = desired(&[
+    alice("Alice Smith", managed("secret"), &server),
+    bob(&server),
+    group("staff", "Staff group", &["alice", "bob"], &server),
+  ]);
+  let runbook = build_runbook_for(&provider, &config, &desired)
+    .await
+    .expect("build_runbook");
+  let adds: Vec<&str> = runbook
+    .iter()
+    .filter_map(|step| step.description.strip_prefix("add "))
+    .collect();
+  assert_eq!(
+    adds,
+    vec![
+      user_dn("alice", &server).as_str(),
+      user_dn("bob", &server).as_str(),
+      group_dn("staff", &server).as_str(),
+    ],
+  );
+}
+
 #[tokio::test]
 async fn removing_an_entry_deletes_its_subtree_deepest_first() {
   let server = TestLdapServer::start().await.expect("start slapd");
