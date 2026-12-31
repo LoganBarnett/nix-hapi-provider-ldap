@@ -15,7 +15,6 @@ repository = "https://github.com/LoganBarnett/nix-hapi-provider-ldap"
 [workspace.dependencies]
 # Logging and tracing
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "fmt"] }
 
 # Utilities
 # tap - Enables method chaining and reduces superfluous local variables
